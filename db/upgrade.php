@@ -303,7 +303,7 @@ function xmldb_auth_oidc_upgrade($oldversion) {
         if ($existingfieldmappingsettings !== false) {
             $userfields = auth_oidc_get_all_user_fields();
 
-            $existingfieldmappingsettings = @unserialize($existingfieldmappingsettings);
+            $existingfieldmappingsettings = unserialize_array($existingfieldmappingsettings);
             if (is_array($existingfieldmappingsettings)) {
                 foreach ($existingfieldmappingsettings as $existingfieldmappingsetting) {
                     $fieldmap = explode('/', $existingfieldmappingsetting);
@@ -757,6 +757,39 @@ function xmldb_auth_oidc_upgrade($oldversion) {
 
         // Oidc savepoint reached.
         upgrade_plugin_savepoint(true, 2026042001.07, 'auth', 'oidc');
+    }
+
+    if ($oldversion < 2026100500.01) {
+        // Rename the single sign out setting to single logout (SLO).
+        $oldvalue = get_config('auth_oidc', 'single_sign_off');
+        if ($oldvalue !== false) {
+            if (get_config('auth_oidc', 'single_logout') === false) {
+                set_config('single_logout', $oldvalue, 'auth_oidc');
+                add_to_config_log('single_logout', null, $oldvalue, 'auth_oidc');
+            }
+            unset_config('single_sign_off', 'auth_oidc');
+        }
+
+        // Oidc savepoint reached.
+        upgrade_plugin_savepoint(true, 2026100500.01, 'auth', 'oidc');
+    }
+
+    if ($oldversion < 2026100500.03) {
+        // The Microsoft identity platform (v2.0) only issues refresh tokens when the offline_access scope is requested.
+        $idptype = get_config('auth_oidc', 'idptype');
+        if ($idptype == AUTH_OIDC_IDP_TYPE_MICROSOFT_IDENTITY_PLATFORM) {
+            $scope = get_config('auth_oidc', 'oidcscope');
+            $scopes = ($scope === false || trim($scope) === '') ? [] : preg_split('/\s+/', trim($scope));
+            if (empty($scopes)) {
+                $scopes = explode(' ', auth_oidc_get_default_scope($idptype));
+            } else if (!in_array('offline_access', $scopes)) {
+                $scopes[] = 'offline_access';
+            }
+            set_config('oidcscope', implode(' ', $scopes), 'auth_oidc');
+        }
+
+        // Oidc savepoint reached.
+        upgrade_plugin_savepoint(true, 2026100500.03, 'auth', 'oidc');
     }
 
     return true;

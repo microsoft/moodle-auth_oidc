@@ -26,6 +26,7 @@
 
 namespace auth_oidc\loginflow;
 
+use auth_oidc\idtokenverifier;
 use auth_oidc\jwt;
 use auth_oidc\oidcclient;
 use auth_oidc\utils;
@@ -152,7 +153,8 @@ class base {
 
         $fieldmappingfromtoken = true;
 
-        if (auth_oidc_is_local_365_installed()) {
+        // Microsoft Entra External ID users have no Microsoft Graph profile, so their fields always come from the tokens.
+        if (auth_oidc_is_local_365_installed() && !auth_oidc_is_entra_external_id()) {
             // User from additional tenants can only sync fields from token.
             // Read the tenant id from the access token, falling back to the ID token: in real Entra
             // flows the access token can be opaque while the ID token is still a JWT carrying 'tid'.
@@ -225,7 +227,7 @@ class base {
                         }
 
                         if (!isset($userdata['userPrincipalName'])) {
-                            if (get_config('auth_oidc', 'idptype') == AUTH_OIDC_IDP_TYPE_MICROSOFT_IDENTITY_PLATFORM) {
+                            if (auth_oidc_uses_v2_endpoints()) {
                                 $upn = $token->claim('preferred_username');
                                 if (empty($upn)) {
                                     $upn = $token->claim('email');
@@ -318,7 +320,7 @@ class base {
                 }
 
                 if (!isset($userdata['userPrincipalName'])) {
-                    if (get_config('auth_oidc', 'idptype') == AUTH_OIDC_IDP_TYPE_MICROSOFT_IDENTITY_PLATFORM) {
+                    if (auth_oidc_uses_v2_endpoints()) {
                         $upn = $token->claim('preferred_username');
                         if (empty($upn)) {
                             $upn = $token->claim('email');
@@ -468,6 +470,7 @@ class base {
         if ($justremovetokens === true) {
             // Delete token data.
             $DB->delete_records('auth_oidc_token', ['userid' => $userrec->id]);
+            \auth_oidc\rolesync::remove_user_roles((int) $userrec->id);
             $eventdata = ['objectid' => $userrec->id, 'userid' => $userrec->id];
             $event = \auth_oidc\event\user_disconnected::create($eventdata);
             $event->trigger();
@@ -567,6 +570,9 @@ class base {
                     throw new moodle_exception($e->errorcode, '', $selfurl);
                 }
 
+                // The user's roles are no longer synced from the ID token, so remove the roles role sync assigned.
+                \auth_oidc\rolesync::remove_user_roles((int) $userrec->id);
+
                 // Delete token data.
                 if (empty($fromform->donotremovetokens)) {
                     $DB->delete_records('auth_oidc_token', ['userid' => $userrec->id]);
@@ -633,6 +639,48 @@ class base {
     }
 
     /**
+     * Get the verifier used to check id_token signatures.
+     *
+     * @return idtokenverifier
+     */
+    protected function get_idtoken_verifier(): idtokenverifier {
+        return new idtokenverifier($this->config);
+    }
+
+    /**
+     * Validate the time and audience claims of an id_token, as required by OpenID Connect Core section 3.1.3.7.
+     *
+     * @param jwt $idtoken The id_token to validate.
+     * @throws moodle_exception If the token is expired, not yet valid, or was not issued for this client.
+     */
+    protected function validate_idtoken_claims(jwt $idtoken): void {
+        $leeway = 300;
+        $now = time();
+
+        $exp = $idtoken->claim('exp');
+        if (!is_numeric($exp) || $now > (int) $exp + $leeway) {
+            utils::debug('Expired or missing exp claim', __METHOD__, $idtoken);
+            throw new moodle_exception('errorauthinvalididtoken', 'auth_oidc');
+        }
+
+        $nbf = $idtoken->claim('nbf');
+        if (!empty($nbf) && (!is_numeric($nbf) || $now + $leeway < (int) $nbf)) {
+            utils::debug('Token not yet valid', __METHOD__, $idtoken);
+            throw new moodle_exception('errorauthinvalididtoken', 'auth_oidc');
+        }
+
+        $clientid = $this->config->clientid ?? '';
+        if ($clientid !== '') {
+            $aud = $idtoken->claim('aud');
+            $audiences = is_array($aud) ? $aud : [$aud];
+            if (!in_array($clientid, $audiences, true)) {
+                utils::debug('Invalid aud claim', __METHOD__, $idtoken);
+                throw new moodle_exception('errorauthinvalididtoken', 'auth_oidc');
+            }
+        }
+    }
+
+    /**
      * Process an idtoken, extract uniqid and construct jwt object.
      *
      * @param string $idtoken Encoded id token.
@@ -640,7 +688,8 @@ class base {
      * @return array List of oidcuniqid and constructed idtoken jwt.
      */
     protected function process_idtoken($idtoken, $orignonce = '') {
-        // Decode and verify idtoken.
+        // Verify the signature and issuer, then decode idtoken.
+        $this->get_idtoken_verifier()->verify((string) $idtoken);
         $idtoken = jwt::instance_from_encoded($idtoken);
         $sub = $idtoken->claim('sub');
         if (empty($sub)) {
@@ -652,6 +701,8 @@ class base {
             utils::debug('Invalid nonce', __METHOD__, $idtoken);
             throw new moodle_exception('errorauthinvalididtoken', 'auth_oidc');
         }
+
+        $this->validate_idtoken_claims($idtoken);
 
         // Use 'oid' if available (Microsoft-specific), or fall back to standard "sub" claim.
         $oidcuniqid = $idtoken->claim('oid');
@@ -671,6 +722,11 @@ class base {
      * @return bool Whether the restriction check passed.
      */
     protected function checkrestrictions(jwt $idtoken) {
+        // User restrictions are not available for Microsoft Entra External ID, so a saved restriction is not applied.
+        if (auth_oidc_is_entra_external_id()) {
+            return true;
+        }
+
         $restrictions = (isset($this->config->userrestrictions)) ? trim($this->config->userrestrictions) : '';
         $hasrestrictions = false;
         $userpassed = false;
@@ -691,6 +747,8 @@ class base {
                         $count = @preg_match($pattern, $oidcusername, $matches);
                         if (!empty($count)) {
                             $userpassed = true;
+                            // Close the output buffer started above before leaving the loop.
+                            ob_end_clean();
                             break;
                         }
                     } catch (moodle_exception $e) {
@@ -850,7 +908,18 @@ class base {
                 $oidcusername = $idtoken->claim($bindingusernameclaim);
                 break;
             case 'auto':
-                if (get_config('auth_oidc', 'idptype') == AUTH_OIDC_IDP_TYPE_MICROSOFT_IDENTITY_PLATFORM) {
+                if (auth_oidc_is_entra_external_id()) {
+                    // The sign-in name and the email address of an External ID user can change, which would break the link
+                    // to the Moodle account, so use the stable identifiers.
+                    $oidcusername = $idtoken->claim('oid');
+                    if (empty($oidcusername)) {
+                        $oidcusername = $idtoken->claim('sub');
+                    }
+
+                    break;
+                }
+
+                if (auth_oidc_uses_v2_endpoints()) {
                     $oidcusername = $idtoken->claim('preferred_username');
                     if (empty($oidcusername)) {
                         $oidcusername = $idtoken->claim('email');
@@ -873,6 +942,15 @@ class base {
                 break;
             default:
                 $oidcusername = '';
+        }
+
+        // The claim selected for Microsoft Entra External ID users may be missing from the token, for example when the
+        // optional claim was not added to the app registration. Fall back to the stable identifiers, as for automatic choice.
+        if (empty($oidcusername) && auth_oidc_is_entra_external_id()) {
+            $oidcusername = $idtoken->claim('oid');
+            if (empty($oidcusername)) {
+                $oidcusername = $idtoken->claim('sub');
+            }
         }
 
         return $oidcusername;

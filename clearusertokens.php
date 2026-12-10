@@ -43,16 +43,18 @@ require_admin();
 $PAGE->set_url($pageurl);
 $PAGE->set_context($context);
 $PAGE->set_pagelayout('admin');
-$PAGE->set_heading(get_string('clear_user_tokens', 'auth_oidc'));
-$PAGE->set_title(get_string('clear_user_tokens', 'auth_oidc'));
+$PAGE->set_title(get_string('settings_page_clear_user_tokens', 'auth_oidc'));
 
 $confirm = optional_param('confirm', 0, PARAM_BOOL);
 $scope = optional_param('scope', 'selected', PARAM_ALPHA);
-$userids = optional_param_array('userids', [], PARAM_INT);
 
 // Step 3: clear the tokens, after the admin has confirmed.
 if ($confirm) {
     require_sesskey();
+
+    // The ids are passed as a comma-separated list in the confirmation URL, as URL parameters cannot be arrays.
+    $userids = optional_param('userids', '', PARAM_SEQUENCE);
+    $userids = ($userids === '') ? [] : array_map('intval', explode(',', $userids));
 
     if ($scope === 'all') {
         $count = auth_oidc_clear_user_tokens();
@@ -76,7 +78,7 @@ if ($formdata = $form->get_data()) {
         $params = ['confirm' => 1, 'scope' => 'all'];
         $message = get_string('clear_user_tokens_confirm_all', 'auth_oidc', auth_oidc_count_users_with_tokens());
     } else {
-        $params = ['confirm' => 1, 'scope' => 'selected', 'userids' => $formdata->userids];
+        $params = ['confirm' => 1, 'scope' => 'selected', 'userids' => implode(',', $formdata->userids)];
         $message = get_string(
             'clear_user_tokens_confirm_selected',
             'auth_oidc',
@@ -85,7 +87,10 @@ if ($formdata = $form->get_data()) {
     }
 
     echo $OUTPUT->header();
-    echo auth_oidc_get_settings_nav_html('auth_oidc_clear_user_tokens');
+    echo auth_oidc_get_settings_nav_html(
+        'auth_oidc_clear_user_tokens',
+        get_string('settings_page_clear_user_tokens', 'auth_oidc')
+    );
     echo $OUTPUT->confirm($message, new url($pageurl, $params), $pageurl);
     echo $OUTPUT->footer();
     exit;
@@ -93,8 +98,14 @@ if ($formdata = $form->get_data()) {
 
 // Step 1: choose whose tokens to clear.
 echo $OUTPUT->header();
-echo auth_oidc_get_settings_nav_html('auth_oidc_clear_user_tokens');
-echo html_writer::div(get_string('clear_user_tokens_desc', 'auth_oidc'), 'mb-3');
+echo auth_oidc_get_settings_nav_html(
+    'auth_oidc_clear_user_tokens',
+    get_string('settings_page_clear_user_tokens', 'auth_oidc')
+);
+// The Microsoft 365 tokens only exist when local_o365 is installed, and not for Microsoft Entra External ID.
+$descriptionstring = auth_oidc_is_local_365_installed() && !auth_oidc_is_entra_external_id() ?
+    'clear_user_tokens_desc' : 'clear_user_tokens_desc_generic';
+echo html_writer::div(get_string($descriptionstring, 'auth_oidc'), 'mb-3');
 
 // The core user selector prints the full name of a user without a first name and last name as a blank space, which
 // leaves an empty option in the list. Mark such users with a "(no name)" label, as the options and the tags of the

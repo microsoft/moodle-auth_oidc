@@ -2,7 +2,32 @@
 
 M.auth_oidc = {};
 
-M.auth_oidc.init = function(Y, idptype_ms, authmethodsecret, authmethodcertificate, authmethodcertificatetext) {
+/**
+ * Keep the scope field in line with the selected IdP type.
+ *
+ * The offline_access scope is added when the Microsoft identity platform (v2.0) is selected, and removed for other IdP types.
+ *
+ * @param {Object} Y YUI instance.
+ * @param {string} idptypeselector Selector of the IdP type field.
+ * @param {string} scopeselector Selector of the scope field.
+ * @param {number} idptype_ms Value of the Microsoft identity platform (v2.0) IdP type.
+ */
+M.auth_oidc.init_scope = function(Y, idptypeselector, scopeselector, idptype_ms) {
+    var $idptype = $(idptypeselector);
+    var $scope = $(scopeselector);
+
+    $idptype.change(function() {
+        var scopes = $.trim($scope.val()).split(/\s+/).filter(function(scope) {
+            return scope !== '' && scope !== 'offline_access';
+        });
+        if ($(this).val() == idptype_ms) {
+            scopes.push('offline_access');
+        }
+        $scope.val(scopes.join(' '));
+    });
+};
+
+M.auth_oidc.init = function(Y, idptype_ms, authmethodsecret, authmethodcertificate, authmethodcertificatetext, idptype_notconnected) {
     var $idptype = $("#id_idptype");
     var $clientauthmethod = $("#id_clientauthmethod");
     var $clientsecret = $("#id_clientsecret");
@@ -37,6 +62,18 @@ M.auth_oidc.init = function(Y, idptype_ms, authmethodsecret, authmethodcertifica
             originalSecretValue = $clientsecret.val();
         }
     }
+
+    // While no IdP type is chosen, only the IdP type is shown. Moodle's hideIf() can't hide the section headers, so hide
+    // them here, and skip the client side validation of the hidden fields, such as the required application ID.
+    var $sections = $("#id_authentication, #id_endpoints, #id_otherparams, #id_secretexpirynotification");
+    var toggleNotConnected = function() {
+        $sections.closest("fieldset").toggle($idptype.val() != idptype_notconnected);
+    };
+    toggleNotConnected();
+    $idptype.change(toggleNotConnected);
+    $("#id_submitbutton").on("click", function() {
+        window.skipClientValidation = ($idptype.val() == idptype_notconnected);
+    });
 
     $idptype.change(function() {
         if ($(this).val() != idptype_ms) {

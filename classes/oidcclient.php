@@ -84,7 +84,7 @@ class oidcclient {
         } else {
             $this->tokenresource = auth_oidc_get_graph_resource();
         }
-        $this->scope = (!empty($scope)) ? $scope : 'openid profile email';
+        $this->scope = (!empty($scope)) ? $scope : auth_oidc_get_default_scope(get_config('auth_oidc', 'idptype'));
     }
 
     /**
@@ -204,7 +204,7 @@ class oidcclient {
             'client_id' => $this->clientid,
             'scope' => $this->scope,
             'nonce' => $nonce,
-            'response_mode' => 'form_post',
+            'response_mode' => utils::is_secure_request() ? 'form_post' : 'query',
             'state' => $this->getnewstate($nonce, $stateparams, $codeverifier),
             'redirect_uri' => $this->redirecturi,
         ];
@@ -215,7 +215,12 @@ class oidcclient {
         }
 
         $idptype = get_config('auth_oidc', 'idptype');
-        if (!in_array($idptype, [AUTH_OIDC_IDP_TYPE_MICROSOFT_IDENTITY_PLATFORM, AUTH_OIDC_IDP_TYPE_OTHER])) {
+        $noresourceidptypes = [
+            AUTH_OIDC_IDP_TYPE_MICROSOFT_IDENTITY_PLATFORM,
+            AUTH_OIDC_IDP_TYPE_MICROSOFT_ENTRA_EXTERNAL_ID,
+            AUTH_OIDC_IDP_TYPE_OTHER,
+        ];
+        if (!in_array($idptype, $noresourceidptypes)) {
             $params['resource'] = $this->tokenresource;
         }
 

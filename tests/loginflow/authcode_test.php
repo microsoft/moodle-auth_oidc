@@ -107,6 +107,102 @@ final class authcode_test extends advanced_testcase {
     }
 
     /**
+     * Data provider for test_has_username_changed().
+     *
+     * @return array
+     */
+    public static function has_username_changed_provider(): array {
+        $oid = 'a1b2c3d4-0000-4000-8000-000000000001';
+
+        return [
+            'External ID, the selected claim was removed from the token' => [
+                AUTH_OIDC_IDP_TYPE_MICROSOFT_ENTRA_EXTERNAL_ID,
+                'jdoe@contoso.com',
+                $oid,
+                ['oid' => $oid, 'sub' => 'subject'],
+                false,
+            ],
+            'External ID, the selected claim was added to the token' => [
+                AUTH_OIDC_IDP_TYPE_MICROSOFT_ENTRA_EXTERNAL_ID,
+                $oid,
+                'jdoe@contoso.com',
+                ['oid' => $oid, 'sub' => 'subject'],
+                false,
+            ],
+            'External ID, the subject is the stable identifier without oid' => [
+                AUTH_OIDC_IDP_TYPE_MICROSOFT_ENTRA_EXTERNAL_ID, 'subject', 'jdoe@contoso.com', ['sub' => 'subject'], false,
+            ],
+            'External ID, the identifier is the same, in a different case' => [
+                AUTH_OIDC_IDP_TYPE_MICROSOFT_ENTRA_EXTERNAL_ID, 'JDoe@contoso.com', 'jdoe@contoso.com', ['oid' => $oid], false,
+            ],
+            'External ID, the selected claim has another value' => [
+                AUTH_OIDC_IDP_TYPE_MICROSOFT_ENTRA_EXTERNAL_ID, 'jdoe@contoso.com', 'john@contoso.com', ['oid' => $oid], true,
+            ],
+            'identity platform, the claim was removed from the token' => [
+                AUTH_OIDC_IDP_TYPE_MICROSOFT_IDENTITY_PLATFORM, 'jdoe@contoso.com', $oid, ['oid' => $oid], true,
+            ],
+            'identity platform, the claim has another value' => [
+                AUTH_OIDC_IDP_TYPE_MICROSOFT_IDENTITY_PLATFORM, 'jdoe@contoso.com', 'john@contoso.com', ['oid' => $oid], true,
+            ],
+            'no username in the token' => [
+                AUTH_OIDC_IDP_TYPE_MICROSOFT_ENTRA_EXTERNAL_ID, 'jdoe@contoso.com', '', ['oid' => $oid], false,
+            ],
+        ];
+    }
+
+    /**
+     * The username of a connected user is only considered changed when the identity changes, and not when the selected
+     * binding claim of a Microsoft Entra External ID user is added to, or removed from, the ID token between two logins.
+     *
+     * @dataProvider has_username_changed_provider
+     * @param int $idptype The IdP type.
+     * @param string $storedidentifier The identifier saved in the token record.
+     * @param string $currentidentifier The identifier of the current login, based on the binding claim.
+     * @param array $claims The claims of the ID token.
+     * @param bool $expected Whether the username is considered changed.
+     * @return void
+     * @covers ::has_username_changed
+     */
+    public function test_has_username_changed(
+        int $idptype,
+        string $storedidentifier,
+        string $currentidentifier,
+        array $claims,
+        bool $expected
+    ): void {
+        set_config('idptype', $idptype, 'auth_oidc');
+        $idtoken = new jwt();
+        $idtoken->set_claims($claims);
+        $tokenrec = (object) ['useridentifier' => $storedidentifier];
+
+        $this->assertSame($expected, phpunit_util::call_internal_method(
+            new authcode(),
+            'has_username_changed',
+            [$idtoken, $tokenrec, $currentidentifier],
+            authcode::class
+        ));
+    }
+
+    /**
+     * Without a token record, there is no change of username.
+     *
+     * @return void
+     * @covers ::has_username_changed
+     */
+    public function test_has_username_changed_without_token_record(): void {
+        set_config('idptype', AUTH_OIDC_IDP_TYPE_MICROSOFT_ENTRA_EXTERNAL_ID, 'auth_oidc');
+        $idtoken = new jwt();
+        $idtoken->set_claims(['oid' => 'a1b2c3d4-0000-4000-8000-000000000001']);
+
+        $this->assertFalse(phpunit_util::call_internal_method(
+            new authcode(),
+            'has_username_changed',
+            [$idtoken, false, 'jdoe@contoso.com'],
+            authcode::class
+        ));
+    }
+
+    /**
      * Data provider for test_handlelogin_rejects_new_user_with_duplicate_email().
      *
      * @return array
@@ -197,6 +293,77 @@ final class authcode_test extends advanced_testcase {
     }
 
     /**
+     * The callback must be rejected on HTTP when the CSRF cookie is missing or does not match the state record.
+     *
+     * @covers ::handleauthresponse
+     */
+    public function test_handleauthresponse_rejects_missing_csrf_cookie_over_http(): void {
+        global $CFG, $DB;
+
+        $CFG->wwwroot = 'http://www.example.com/moodle';
+        $CFG->sslproxy = false;
+        unset($_COOKIE['auth_oidc_csrf']);
+
+        $DB->insert_record('auth_oidc_state', (object) [
+            'sesskey' => 'attacker01',
+            'state' => 'attackerstate',
+            'nonce' => 'Ntestnonce',
+            'timecreated' => time(),
+            'additionaldata' => serialize([]),
+        ]);
+
+        $loginflow = new authcode();
+        foreach ([null, 'wrongsesskey'] as $cookie) {
+            if ($cookie !== null) {
+                $_COOKIE['auth_oidc_csrf'] = $cookie;
+            }
+            try {
+                phpunit_util::call_internal_method(
+                    $loginflow,
+                    'handleauthresponse',
+                    [['code' => 'thecode', 'state' => 'attackerstate']],
+                    authcode::class
+                );
+                $this->fail('Expected the callback to be rejected.');
+            } catch (\moodle_exception $e) {
+                $this->assertEquals('errorauthunknownstate', $e->errorcode);
+            }
+            // The state record is consumed on failure; recreate it for the next iteration.
+            $this->assertFalse($DB->record_exists('auth_oidc_state', ['state' => 'attackerstate']));
+            $DB->insert_record('auth_oidc_state', (object) [
+                'sesskey' => 'attacker01',
+                'state' => 'attackerstate',
+                'nonce' => 'Ntestnonce',
+                'timecreated' => time(),
+                'additionaldata' => serialize([]),
+            ]);
+        }
+        unset($_COOKIE['auth_oidc_csrf']);
+    }
+
+    /**
+     * Over HTTP the CSRF cookie must be storable by browsers (not Secure, SameSite=Lax); over HTTPS it is SameSite=None; Secure.
+     *
+     * @covers ::get_csrf_cookie_options
+     */
+    public function test_csrf_cookie_options(): void {
+        global $CFG;
+
+        $loginflow = new authcode();
+
+        $CFG->wwwroot = 'http://www.example.com/moodle';
+        $CFG->sslproxy = false;
+        $options = phpunit_util::call_internal_method($loginflow, 'get_csrf_cookie_options', [100], authcode::class);
+        $this->assertFalse($options['secure']);
+        $this->assertEquals('Lax', $options['samesite']);
+
+        $CFG->sslproxy = true;
+        $options = phpunit_util::call_internal_method($loginflow, 'get_csrf_cookie_options', [100], authcode::class);
+        $this->assertTrue($options['secure']);
+        $this->assertEquals('None', $options['samesite']);
+    }
+
+    /**
      * The code verifier stored with the state must be the one sent in the token request, and a state without one must
      * be exchanged without PKCE.
      *
@@ -212,11 +379,10 @@ final class authcode_test extends advanced_testcase {
     ): void {
         global $CFG, $DB;
 
-        // The CSRF cookie check, which sets a cookie and so cannot run after PHPUnit has started output, is only done over
-        // HTTPS. It is not what is tested here, so make sure it is skipped whatever the test environment's wwwroot is.
+        // The CSRF check is not what is tested here, so provide the matching CSRF cookie.
         $CFG->wwwroot = 'http://www.example.com/moodle';
         $CFG->sslproxy = false;
-        unset($_COOKIE['auth_oidc_csrf']);
+        $_COOKIE['auth_oidc_csrf'] = sesskey();
 
         set_config('clientid', 'clientid', 'auth_oidc');
         set_config('clientsecret', 'clientsecret', 'auth_oidc');
@@ -236,7 +402,7 @@ final class authcode_test extends advanced_testcase {
 
         // An ID token without a subject makes the login stop right after the token request, which is all that is checked here.
         $encode = static fn(array $data): string => rtrim(strtr(base64_encode(json_encode($data)), '+/', '-_'), '=');
-        $idtoken = $encode(['alg' => 'none']) . '.' . $encode(['aud' => 'clientid']) . '.';
+        $idtoken = $encode(['alg' => 'RS256']) . '.' . $encode(['aud' => 'clientid']) . '.';
         $httpclient = new \auth_oidc\tests\mockhttpclient();
         $httpclient->set_response(json_encode(['id_token' => $idtoken, 'access_token' => 'accesstoken']));
 
@@ -360,5 +526,78 @@ final class authcode_test extends advanced_testcase {
             'other error' => ['access_denied', 'AADSTS65004: The user declined to consent.', false],
             'no error' => ['', '', false],
         ];
+    }
+
+    /**
+     * Test preparing a step-up authentication.
+     *
+     * @covers ::prepare_stepup
+     * @return void
+     */
+    public function test_prepare_stepup(): void {
+        global $SESSION;
+        $this->resetAfterTest();
+
+        // Only a logged in user can step up.
+        $this->assertFalse(authcode::prepare_stepup('{"access_token":{"acrs":{}}}'));
+        $this->assertObjectNotHasProperty('auth_oidc_stepup', $SESSION);
+
+        $this->setUser($this->getDataGenerator()->create_user());
+
+        $claims = '{"access_token":{"capolids":{"essential":true,"values":["abc"]}}}';
+        $this->assertTrue(authcode::prepare_stepup($claims, 'https://example.com/page'));
+        $this->assertSame($claims, $SESSION->auth_oidc_stepup['claims']);
+        $this->assertSame('https://example.com/page', $SESSION->auth_oidc_stepup['returnurl']);
+    }
+
+    /**
+     * Test that a step-up without a valid claims challenge is prepared as a plain re-authentication.
+     *
+     * @param string $claims The claims challenge.
+     * @covers ::prepare_stepup
+     * @dataProvider prepare_stepup_without_claims_provider
+     * @return void
+     */
+    public function test_prepare_stepup_without_claims(string $claims): void {
+        global $SESSION;
+        $this->resetAfterTest();
+        $this->setUser($this->getDataGenerator()->create_user());
+
+        // A previous challenge must not be reused.
+        authcode::prepare_stepup('{"access_token":{"acrs":{}}}');
+        $this->assertTrue(authcode::prepare_stepup($claims));
+        $this->assertSame('', $SESSION->auth_oidc_stepup['claims']);
+        $this->assertNull($SESSION->auth_oidc_stepup['returnurl']);
+    }
+
+    /**
+     * Data provider for test_prepare_stepup_without_claims().
+     *
+     * @return array
+     */
+    public static function prepare_stepup_without_claims_provider(): array {
+        return [
+            'no claims' => [''],
+            'not json' => ['not json'],
+            'empty array' => ['[]'],
+            'empty object' => ['{}'],
+            'not an object' => ['"claims"'],
+        ];
+    }
+
+    /**
+     * Test that empty nested objects in a claims challenge are not turned into arrays.
+     *
+     * @covers ::prepare_stepup
+     * @return void
+     */
+    public function test_prepare_stepup_keeps_empty_objects(): void {
+        global $SESSION;
+        $this->resetAfterTest();
+        $this->setUser($this->getDataGenerator()->create_user());
+
+        $claims = '{"access_token":{"acrs":{}}}';
+        $this->assertTrue(authcode::prepare_stepup($claims));
+        $this->assertSame($claims, $SESSION->auth_oidc_stepup['claims']);
     }
 }

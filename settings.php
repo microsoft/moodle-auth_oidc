@@ -29,10 +29,15 @@ defined('MOODLE_INTERNAL') || die();
 use auth_oidc\adminsetting\auth_oidc_admin_setting_customclaims;
 use auth_oidc\adminsetting\auth_oidc_admin_setting_endpoint;
 use auth_oidc\adminsetting\auth_oidc_admin_setting_iconselect;
+use auth_oidc\adminsetting\auth_oidc_admin_setting_idptype;
+use auth_oidc\adminsetting\auth_oidc_admin_setting_logoutendpoint;
 use auth_oidc\adminsetting\auth_oidc_admin_setting_redirecturi;
+use auth_oidc\adminsetting\auth_oidc_admin_setting_rolesyncmapping;
 use auth_oidc\adminsetting\auth_oidc_admin_setting_secretexpiryrecipients;
 use auth_oidc\adminsetting\auth_oidc_admin_setting_section_heading;
 use auth_oidc\adminsetting\auth_oidc_admin_setting_stateexpiry;
+use auth_oidc\adminsetting\auth_oidc_admin_setting_userrestrictions;
+use auth_oidc\adminsetting\auth_oidc_admin_setting_userrestrictionscasesensitive;
 use auth_oidc\utils;
 use core\url;
 
@@ -45,9 +50,23 @@ if ($hassiteconfig) {
         redirect(new \core\url('/admin/settings.php', ['section' => 'authsettingoidc']));
     }
 
+    // Keep the scope in line with the selected IdP type on the application settings page.
+    if ($PAGE->has_set_url() && $PAGE->url->get_param('section') === 'authsettingoidc') {
+        $PAGE->requires->jquery();
+        $PAGE->requires->js_init_call(
+            'M.auth_oidc.init_scope',
+            ['#id_s_auth_oidc_idptype', '#id_s_auth_oidc_oidcscope', AUTH_OIDC_IDP_TYPE_MICROSOFT_IDENTITY_PLATFORM],
+            true,
+            ['name' => 'auth_oidc', 'fullpath' => '/auth/oidc/js/module.js']
+        );
+    }
+
     // Add folder for OIDC settings.
     $oidcfolder = new admin_category('oidcfolder', get_string('pluginname', 'auth_oidc'));
     $ADMIN->add('authsettings', $oidcfolder);
+
+    $idptype = get_config('auth_oidc', 'idptype');
+    $notconnected = empty($idptype);
 
     // Application configuration settings page.
     // Registered as 'authsettingoidc' (Moodle's "authsetting<authname>" convention for auth
@@ -91,18 +110,19 @@ if ($hassiteconfig) {
 
     // IdP type.
     $idptypeoptions = [
+        AUTH_OIDC_IDP_TYPE_NOT_CONNECTED => get_string('idp_type_not_connected', 'auth_oidc'),
         AUTH_OIDC_IDP_TYPE_MICROSOFT_ENTRA_ID => get_string('idp_type_microsoft_entra_id', 'auth_oidc'),
         AUTH_OIDC_IDP_TYPE_MICROSOFT_IDENTITY_PLATFORM => get_string('idp_type_microsoft_identity_platform', 'auth_oidc'),
+        AUTH_OIDC_IDP_TYPE_MICROSOFT_ENTRA_EXTERNAL_ID => get_string('idp_type_microsoft_entra_external_id', 'auth_oidc'),
         AUTH_OIDC_IDP_TYPE_OTHER => get_string('idp_type_other', 'auth_oidc'),
     ];
-    $idptypesetting = new admin_setting_configselect(
+    $idptypesetting = new auth_oidc_admin_setting_idptype(
         'auth_oidc/idptype',
         get_string('idptype', 'auth_oidc'),
         get_string('idptype_help', 'auth_oidc'),
-        AUTH_OIDC_IDP_TYPE_MICROSOFT_ENTRA_ID,
+        AUTH_OIDC_IDP_TYPE_NOT_CONNECTED,
         $idptypeoptions
     );
-    $idptypesetting->set_updatedcallback('auth_oidc_reset_app_tokens');
     $idptypesetting->set_updatedcallback('auth_oidc_validate_auth_settings');
     $applicationsettings->add($idptypesetting);
 
@@ -118,9 +138,13 @@ if ($hassiteconfig) {
         AUTH_OIDC_MICROSOFT_CLOUD_GLOBAL,
         $microsoftcloudoptions
     );
-    $microsoftcloudsetting->set_updatedcallback('auth_oidc_reset_app_tokens');
     $applicationsettings->add($microsoftcloudsetting);
-    $applicationsettings->hide_if('auth_oidc/microsoftcloud', 'auth_oidc/idptype', 'eq', AUTH_OIDC_IDP_TYPE_OTHER);
+
+    // Settings that only apply to the Microsoft cloud based IdP types are hidden when no IdP is configured yet, for another
+    // IdP, or for Microsoft Entra External ID, which has no Microsoft cloud choice and no Microsoft Graph application.
+    $nonmicrosoftidptypes = AUTH_OIDC_IDP_TYPE_NOT_CONNECTED . '|' . AUTH_OIDC_IDP_TYPE_OTHER . '|' .
+        AUTH_OIDC_IDP_TYPE_MICROSOFT_ENTRA_EXTERNAL_ID;
+    $applicationsettings->hide_if('auth_oidc/microsoftcloud', 'auth_oidc/idptype', 'in', $nonmicrosoftidptypes);
 
     // Client ID.
     $clientidsetting = new admin_setting_configtext(
@@ -130,11 +154,10 @@ if ($hassiteconfig) {
         '',
         PARAM_TEXT
     );
-    $clientidsetting->set_updatedcallback('auth_oidc_reset_app_tokens');
     $applicationsettings->add($clientidsetting);
 
     // Authentication heading.
-    $applicationsettings->add(new admin_setting_heading(
+    $applicationsettings->add(new auth_oidc_admin_setting_section_heading(
         'auth_oidc/application_auth_heading',
         get_string('settings_section_authentication', 'auth_oidc'),
         ''
@@ -145,14 +168,13 @@ if ($hassiteconfig) {
         AUTH_OIDC_AUTH_METHOD_SECRET => get_string('auth_method_secret', 'auth_oidc'),
         AUTH_OIDC_AUTH_METHOD_CERTIFICATE => get_string('auth_method_certificate', 'auth_oidc'),
     ];
-    $clientauthmethodsetting = new admin_setting_configselect(
+    $clientauthmethodsetting = new \auth_oidc\adminsetting\auth_oidc_admin_setting_clientauthmethod(
         'auth_oidc/clientauthmethod',
         get_string('clientauthmethod', 'auth_oidc'),
         get_string('clientauthmethod_help', 'auth_oidc'),
         AUTH_OIDC_AUTH_METHOD_SECRET,
         $clientauthmethoptions
     );
-    $clientauthmethodsetting->set_updatedcallback('auth_oidc_reset_app_tokens');
     $clientauthmethodsetting->set_updatedcallback('auth_oidc_validate_auth_settings');
     $applicationsettings->add($clientauthmethodsetting);
 
@@ -163,7 +185,6 @@ if ($hassiteconfig) {
         get_string('clientsecret_help', 'auth_oidc'),
         ''
     );
-    $clientsecretsetting->set_updatedcallback('auth_oidc_reset_app_tokens');
     $clientsecretsetting->set_updatedcallback('auth_oidc_validate_auth_settings');
     $applicationsettings->add($clientsecretsetting);
 
@@ -179,7 +200,6 @@ if ($hassiteconfig) {
         AUTH_OIDC_AUTH_CERT_SOURCE_TEXT,
         $certsourceoptions
     );
-    $clientcertsourcesetting->set_updatedcallback('auth_oidc_reset_app_tokens');
     $clientcertsourcesetting->set_updatedcallback('auth_oidc_validate_auth_settings');
     $applicationsettings->add($clientcertsourcesetting);
 
@@ -191,7 +211,6 @@ if ($hassiteconfig) {
         '',
         PARAM_TEXT
     );
-    $clientprivatekeysetting->set_updatedcallback('auth_oidc_reset_app_tokens');
     $clientprivatekeysetting->set_updatedcallback('auth_oidc_validate_auth_settings');
     $applicationsettings->add($clientprivatekeysetting);
 
@@ -203,7 +222,6 @@ if ($hassiteconfig) {
         '',
         PARAM_TEXT
     );
-    $clientcertsetting->set_updatedcallback('auth_oidc_reset_app_tokens');
     $clientcertsetting->set_updatedcallback('auth_oidc_validate_auth_settings');
     $applicationsettings->add($clientcertsetting);
 
@@ -215,7 +233,6 @@ if ($hassiteconfig) {
         '',
         PARAM_FILE
     );
-    $clientprivatekeyfilesetting->set_updatedcallback('auth_oidc_reset_app_tokens');
     $clientprivatekeyfilesetting->set_updatedcallback('auth_oidc_validate_auth_settings');
     $applicationsettings->add($clientprivatekeyfilesetting);
 
@@ -227,7 +244,6 @@ if ($hassiteconfig) {
         '',
         PARAM_FILE
     );
-    $clientcertfilesetting->set_updatedcallback('auth_oidc_reset_app_tokens');
     $clientcertfilesetting->set_updatedcallback('auth_oidc_validate_auth_settings');
     $applicationsettings->add($clientcertfilesetting);
 
@@ -238,12 +254,11 @@ if ($hassiteconfig) {
         get_string('clientcertpassphrase_help', 'auth_oidc'),
         ''
     );
-    $clientcertpassphrasesetting->set_updatedcallback('auth_oidc_reset_app_tokens');
     $clientcertpassphrasesetting->set_updatedcallback('auth_oidc_validate_auth_settings');
     $applicationsettings->add($clientcertpassphrasesetting);
 
     // Endpoints heading.
-    $applicationsettings->add(new admin_setting_heading(
+    $applicationsettings->add(new auth_oidc_admin_setting_section_heading(
         'auth_oidc/application_endpoints_heading',
         get_string('settings_section_endpoints', 'auth_oidc'),
         ''
@@ -257,7 +272,6 @@ if ($hassiteconfig) {
         auth_oidc_get_login_baseurl() . '/organizations/oauth2/authorize',
         'auth'
     );
-    $authendpointsetting->set_updatedcallback('auth_oidc_reset_app_tokens');
     $applicationsettings->add($authendpointsetting);
 
     // Token endpoint.
@@ -268,11 +282,10 @@ if ($hassiteconfig) {
         auth_oidc_get_login_baseurl() . '/organizations/oauth2/token',
         'token'
     );
-    $tokenendpointsetting->set_updatedcallback('auth_oidc_reset_app_tokens');
     $applicationsettings->add($tokenendpointsetting);
 
     // Other parameters heading.
-    $applicationsettings->add(new admin_setting_heading(
+    $applicationsettings->add(new auth_oidc_admin_setting_section_heading(
         'auth_oidc/application_otherparams_heading',
         get_string('settings_section_other_params', 'auth_oidc'),
         ''
@@ -286,7 +299,6 @@ if ($hassiteconfig) {
         auth_oidc_get_graph_resource(),
         PARAM_TEXT
     );
-    $oidcresourcesetting->set_updatedcallback('auth_oidc_reset_app_tokens');
     $applicationsettings->add($oidcresourcesetting);
 
     // Conditional display: OIDC resource is only sent for Microsoft Entra ID (v1.0).
@@ -302,10 +314,9 @@ if ($hassiteconfig) {
         'auth_oidc/oidcscope',
         get_string('oidcscope', 'auth_oidc'),
         get_string('oidcscope_help', 'auth_oidc'),
-        'openid profile email',
+        auth_oidc_get_default_scope(get_config('auth_oidc', 'idptype')),
         PARAM_TEXT
     );
-    $oidcscopesetting->set_updatedcallback('auth_oidc_reset_app_tokens');
     $applicationsettings->add($oidcscopesetting);
 
     // Custom claims.
@@ -431,8 +442,8 @@ if ($hassiteconfig) {
         $applicationsettings->hide_if(
             'auth_oidc/secretexpiryrecipients',
             'auth_oidc/idptype',
-            'eq',
-            AUTH_OIDC_IDP_TYPE_OTHER
+            'in',
+            $nonmicrosoftidptypes
         );
 
         // Hide the section heading too, so an empty section isn't shown when the only
@@ -446,73 +457,90 @@ if ($hassiteconfig) {
         $applicationsettings->hide_if(
             'auth_oidc/application_secretexpiry_heading',
             'auth_oidc/idptype',
-            'eq',
-            AUTH_OIDC_IDP_TYPE_OTHER
+            'in',
+            $nonmicrosoftidptypes
         );
+    }
+
+    // While no IdP type is chosen ("Not connected"), only the IdP type and the redirect URI, which is needed to register
+    // the application, are shown. The other settings stay registered so their defaults are still saved on installation.
+    $alwaysvisible = ['auth_oidc_application_nav', 'auth_oidc/application_basic_heading', 'auth_oidc/redirecturi',
+        'auth_oidc/idptype'];
+    // These settings already have an IdP type condition that also hides them for "Not connected": the Microsoft cloud and
+    // secret expiry settings are hidden for the non Microsoft IdP types, and the OIDC resource for all but Entra ID (v1.0).
+    $alreadyhiddenwhennotconnected = ['auth_oidc/microsoftcloud', 'auth_oidc/oidcresource', 'auth_oidc/secretexpiryrecipients',
+        'auth_oidc/application_secretexpiry_heading'];
+    foreach ($applicationsettings->settings as $setting) {
+        $settingname = ($setting->plugin ? $setting->plugin . '/' : '') . $setting->name;
+        if (!in_array($settingname, $alwaysvisible) && !in_array($settingname, $alreadyhiddenwhennotconnected)) {
+            $applicationsettings->hide_if($settingname, 'auth_oidc/idptype', 'eq', (string) AUTH_OIDC_IDP_TYPE_NOT_CONNECTED);
+        }
     }
 
     $ADMIN->add('oidcfolder', $applicationsettings);
 
-    $idptype = get_config('auth_oidc', 'idptype');
-    if ($idptype) {
-        // Binding username claim settings page.
-        $bindingusernamesettings = new admin_settingpage(
+    // The binding username claim page is registered even before the IdP type is configured, so that its settings are
+    // saved together with the other default settings on the new settings page after installation, instead of appearing
+    // on a second page once the IdP type is stored. Until then the options follow the default IdP type, and the page is
+    // hidden from the admin tree and the tabs.
+    $bindingidptype = $idptype ?: AUTH_OIDC_IDP_TYPE_MICROSOFT_ENTRA_ID;
+    // Binding username claim settings page.
+    $bindingusernamesettings = new \auth_oidc\adminsetting\auth_oidc_admin_settingpage(
+        'auth_oidc_binding_username_claim',
+        get_string('settings_page_binding_username_claim', 'auth_oidc'),
+        'moodle/site:config',
+        $notconnected
+    );
+
+    // Add navigation tabs, with a warning that this is an advanced setting.
+    $bindingusernamesettings->add(new admin_setting_heading(
+        'auth_oidc_binding_username_claim_nav',
+        '',
+        auth_oidc_get_settings_nav_html(
             'auth_oidc_binding_username_claim',
-            get_string('settings_page_binding_username_claim', 'auth_oidc')
-        );
+            null,
+            auth_oidc_get_binding_username_claim_warning_html()
+        )
+    ));
 
-        // Add navigation tabs, with a warning that this is an advanced setting.
-        $bindingusernamesettings->add(new admin_setting_heading(
-            'auth_oidc_binding_username_claim_nav',
-            '',
-            auth_oidc_get_settings_nav_html(
-                'auth_oidc_binding_username_claim',
-                null,
-                auth_oidc_get_binding_username_claim_warning_html()
-            )
-        ));
-
-        // Determine options and description based on IdP type and user sync state.
-        switch ($idptype) {
-            case AUTH_OIDC_IDP_TYPE_OTHER:
-                $bindingclaimdesc = 'binding_username_claim_help_non_ms';
+    // Determine options and description based on IdP type and user sync state.
+    switch ($bindingidptype) {
+        case AUTH_OIDC_IDP_TYPE_OTHER:
+            $bindingclaimdesc = 'binding_username_claim_help_non_ms';
+            $bindingusernameoptions = [
+                'auto' => get_string('binding_username_auto', 'auth_oidc'),
+                'preferred_username' => 'preferred_username',
+                'email' => 'email',
+                'unique_name' => 'unique_name',
+                'sub' => 'sub',
+                'samaccountname' => 'samaccountname',
+                'custom' => get_string('binding_username_custom', 'auth_oidc'),
+            ];
+            break;
+        case AUTH_OIDC_IDP_TYPE_MICROSOFT_ENTRA_EXTERNAL_ID:
+            // External ID tokens do not carry workforce claims such as upn or samaccountname, and the user sync of
+            // local_o365 is not available for External ID tenants.
+            $bindingclaimdesc = 'binding_username_claim_help_external_id';
+            $bindingusernameoptions = [
+                'auto' => get_string('binding_username_auto', 'auth_oidc'),
+                'oid' => 'oid',
+                'sub' => 'sub',
+                'preferred_username' => 'preferred_username',
+                'custom' => get_string('binding_username_custom', 'auth_oidc'),
+            ];
+            break;
+        case AUTH_OIDC_IDP_TYPE_MICROSOFT_IDENTITY_PLATFORM:
+        case AUTH_OIDC_IDP_TYPE_MICROSOFT_ENTRA_ID:
+            if (auth_oidc_is_local_365_installed() && auth_oidc_is_user_sync_enabled()) {
+                $bindingclaimdesc = 'binding_username_claim_help_ms_with_user_sync';
                 $bindingusernameoptions = [
                     'auto' => get_string('binding_username_auto', 'auth_oidc'),
-                    'preferred_username' => 'preferred_username',
                     'email' => 'email',
-                    'unique_name' => 'unique_name',
-                    'sub' => 'sub',
+                    'upn' => 'upn',
+                    'oid' => 'oid',
                     'samaccountname' => 'samaccountname',
-                    'custom' => get_string('binding_username_custom', 'auth_oidc'),
                 ];
-                break;
-            case AUTH_OIDC_IDP_TYPE_MICROSOFT_IDENTITY_PLATFORM:
-            case AUTH_OIDC_IDP_TYPE_MICROSOFT_ENTRA_ID:
-                if (auth_oidc_is_local_365_installed() && auth_oidc_is_user_sync_enabled()) {
-                    $bindingclaimdesc = 'binding_username_claim_help_ms_with_user_sync';
-                    $bindingusernameoptions = [
-                        'auto' => get_string('binding_username_auto', 'auth_oidc'),
-                        'email' => 'email',
-                        'upn' => 'upn',
-                        'oid' => 'oid',
-                        'samaccountname' => 'samaccountname',
-                    ];
-                } else {
-                    $bindingclaimdesc = 'binding_username_claim_help_ms_no_user_sync';
-                    $bindingusernameoptions = [
-                        'auto' => get_string('binding_username_auto', 'auth_oidc'),
-                        'preferred_username' => 'preferred_username',
-                        'email' => 'email',
-                        'upn' => 'upn',
-                        'unique_name' => 'unique_name',
-                        'oid' => 'oid',
-                        'sub' => 'sub',
-                        'samaccountname' => 'samaccountname',
-                        'custom' => get_string('binding_username_custom', 'auth_oidc'),
-                    ];
-                }
-                break;
-            default:
+            } else {
                 $bindingclaimdesc = 'binding_username_claim_help_ms_no_user_sync';
                 $bindingusernameoptions = [
                     'auto' => get_string('binding_username_auto', 'auth_oidc'),
@@ -520,49 +548,65 @@ if ($hassiteconfig) {
                     'email' => 'email',
                     'upn' => 'upn',
                     'unique_name' => 'unique_name',
-                    'sub' => 'sub',
                     'oid' => 'oid',
+                    'sub' => 'sub',
                     'samaccountname' => 'samaccountname',
                     'custom' => get_string('binding_username_custom', 'auth_oidc'),
                 ];
-        }
+            }
+            break;
+        default:
+            $bindingclaimdesc = 'binding_username_claim_help_ms_no_user_sync';
+            $bindingusernameoptions = [
+                'auto' => get_string('binding_username_auto', 'auth_oidc'),
+                'preferred_username' => 'preferred_username',
+                'email' => 'email',
+                'upn' => 'upn',
+                'unique_name' => 'unique_name',
+                'sub' => 'sub',
+                'oid' => 'oid',
+                'samaccountname' => 'samaccountname',
+                'custom' => get_string('binding_username_custom', 'auth_oidc'),
+            ];
+    }
 
-        $bindingusernamesettings->add(new admin_setting_configselect(
-            'auth_oidc/bindingusernameclaim',
-            get_string('bindingusernameclaim', 'auth_oidc'),
-            get_string($bindingclaimdesc, 'auth_oidc'),
-            'auto',
-            $bindingusernameoptions
-        ));
+    $bindingusernamesettings->add(new admin_setting_configselect(
+        'auth_oidc/bindingusernameclaim',
+        get_string('bindingusernameclaim', 'auth_oidc'),
+        get_string($bindingclaimdesc, 'auth_oidc'),
+        'auto',
+        $bindingusernameoptions
+    ));
 
-        // Custom claim name (only when the 'custom' option is available for the current IdP type).
-        if (array_key_exists('custom', $bindingusernameoptions)) {
-            $bindingusernamesettings->add(
-                new admin_setting_configtext(
-                    'auth_oidc/customclaimname',
-                    get_string('customclaimname', 'auth_oidc'),
-                    get_string('customclaimname_description', 'auth_oidc'),
-                    '',
-                    PARAM_TEXT
-                )
-            );
-            $bindingusernamesettings->hide_if(
+    // Custom claim name (only when the 'custom' option is available for the current IdP type).
+    if (array_key_exists('custom', $bindingusernameoptions)) {
+        $bindingusernamesettings->add(
+            new admin_setting_configtext(
                 'auth_oidc/customclaimname',
-                'auth_oidc/bindingusernameclaim',
-                'neq',
-                'custom'
-            );
-        }
+                get_string('customclaimname', 'auth_oidc'),
+                get_string('customclaimname_description', 'auth_oidc'),
+                '',
+                PARAM_TEXT
+            )
+        );
+        $bindingusernamesettings->hide_if(
+            'auth_oidc/customclaimname',
+            'auth_oidc/bindingusernameclaim',
+            'neq',
+            'custom'
+        );
+    }
 
-        $toolurl = new url('/auth/oidc/change_binding_username_claim_tool.php');
-        $bindingusernamesettings->add(new admin_setting_heading(
-            'auth_oidc_binding_username_claim_tool_link',
-            '',
-            get_string('binding_username_claim_tool_link_desc', 'auth_oidc', $toolurl->out())
-        ));
+    $toolurl = new url('/auth/oidc/change_binding_username_claim_tool.php');
+    $bindingusernamesettings->add(new admin_setting_heading(
+        'auth_oidc_binding_username_claim_tool_link',
+        '',
+        get_string('binding_username_claim_tool_link_desc', 'auth_oidc', $toolurl->out())
+    ));
 
-        $ADMIN->add('oidcfolder', $bindingusernamesettings);
+    $ADMIN->add('oidcfolder', $bindingusernamesettings);
 
+    if ($idptype) {
         // Change binding username claim tool page (bulk migration tool, not a settings page).
         $ADMIN->add(
             'oidcfolder',
@@ -575,7 +619,12 @@ if ($hassiteconfig) {
     }
 
     // Other settings page and its settings.
-    $settings = new admin_settingpage('auth_oidc_other_settings', get_string('settings_page_other_settings', 'auth_oidc'));
+    $settings = new \auth_oidc\adminsetting\auth_oidc_admin_settingpage(
+        'auth_oidc_other_settings',
+        get_string('settings_page_other_settings', 'auth_oidc'),
+        'moodle/site:config',
+        $notconnected
+    );
 
     // Add navigation tabs.
     $settings->add(new admin_setting_heading(
@@ -629,7 +678,8 @@ if ($hassiteconfig) {
         new admin_setting_configtext(
             'auth_oidc/domainhint',
             get_string('cfg_domainhint_key', 'auth_oidc'),
-            get_string('cfg_domainhint_desc', 'auth_oidc'),
+            get_string('cfg_domainhint_desc', 'auth_oidc') . '<br/>' .
+                get_string('cfg_domainhint_external_id_note', 'auth_oidc'),
             '',
             PARAM_TEXT
         )
@@ -698,12 +748,15 @@ if ($hassiteconfig) {
         )
     );
 
-    // User restrictions.
+    // User restrictions. They are matched against the binding username claim, which is not a meaningful value for
+    // Microsoft Entra External ID, so they are disabled for it.
+    $userrestrictionsnote = auth_oidc_is_entra_external_id() ?
+        html_writer::div(get_string('cfg_userrestrictions_disabled_external_id', 'auth_oidc'), 'alert alert-info') : '';
     $settings->add(
-        new admin_setting_configtextarea(
+        new auth_oidc_admin_setting_userrestrictions(
             'auth_oidc/userrestrictions',
             get_string('cfg_userrestrictions_key', 'auth_oidc'),
-            get_string('cfg_userrestrictions_desc', 'auth_oidc'),
+            $userrestrictionsnote . get_string('cfg_userrestrictions_desc', 'auth_oidc'),
             '',
             PARAM_TEXT
         )
@@ -711,7 +764,7 @@ if ($hassiteconfig) {
 
     // User restrictions case sensitivity.
     $settings->add(
-        new admin_setting_configcheckbox(
+        new auth_oidc_admin_setting_userrestrictionscasesensitive(
             'auth_oidc/userrestrictionscasesensitive',
             get_string('cfg_userrestrictionscasesensitive_key', 'auth_oidc'),
             get_string('cfg_userrestrictionscasesensitive_desc', 'auth_oidc'),
@@ -751,37 +804,37 @@ if ($hassiteconfig) {
 
     $settings->hide_if('auth_oidc/dummyemaildomain', 'auth_oidc/generatedummyemail', 'notchecked');
 
-    // Sign out integration heading.
+    // Logout integration heading.
     $settings->add(
         new admin_setting_heading(
             'auth_oidc/sign_out_heading',
-            get_string('heading_sign_out', 'auth_oidc'),
-            get_string('heading_sign_out_desc', 'auth_oidc')
+            get_string('heading_logout', 'auth_oidc'),
+            get_string('heading_logout_desc', 'auth_oidc')
         )
     );
 
-    // Single sign out from Moodle to IdP.
+    // Single logout (SLO) from Moodle to IdP.
     $settings->add(
         new admin_setting_configcheckbox(
-            'auth_oidc/single_sign_off',
-            get_string('cfg_signoffintegration_key', 'auth_oidc'),
-            get_string('cfg_signoffintegration_desc', 'auth_oidc', $CFG->wwwroot),
+            'auth_oidc/single_logout',
+            get_string('cfg_singlelogout_key', 'auth_oidc'),
+            get_string('cfg_singlelogout_desc', 'auth_oidc', $CFG->wwwroot),
             '0'
         )
     );
 
     // IdP logout endpoint.
     $settings->add(
-        new admin_setting_configtext(
+        new auth_oidc_admin_setting_logoutendpoint(
             'auth_oidc/logouturi',
             get_string('cfg_logoutendpoint_key', 'auth_oidc'),
-            get_string('cfg_logoutendpoint_desc', 'auth_oidc'),
-            auth_oidc_get_login_baseurl() . '/organizations/oauth2/logout',
-            PARAM_URL
+            get_string('cfg_logoutendpoint_desc', 'auth_oidc') . '<br/>' .
+                get_string('cfg_logoutendpoint_external_id_note', 'auth_oidc'),
+            auth_oidc_get_login_baseurl() . '/organizations/oauth2/logout'
         )
     );
 
-    $settings->hide_if('auth_oidc/logouturi', 'auth_oidc/single_sign_off', 'notchecked');
+    $settings->hide_if('auth_oidc/logouturi', 'auth_oidc/single_logout', 'notchecked');
 
     // Front channel logout URL.
     $settings->add(
@@ -929,7 +982,9 @@ if ($hassiteconfig) {
         new admin_externalpage(
             'auth_oidc_cleanup_oidc_tokens',
             get_string('settings_page_cleanup_oidc_tokens', 'auth_oidc'),
-            new url('/auth/oidc/cleanupoidctokens.php')
+            new url('/auth/oidc/cleanupoidctokens.php'),
+            'moodle/site:config',
+            $notconnected
         )
     );
 
@@ -939,12 +994,19 @@ if ($hassiteconfig) {
         new admin_externalpage(
             'auth_oidc_clear_user_tokens',
             get_string('settings_page_clear_user_tokens', 'auth_oidc'),
-            new url('/auth/oidc/clearusertokens.php')
+            new url('/auth/oidc/clearusertokens.php'),
+            'moodle/site:config',
+            $notconnected
         )
     );
 
     // Other settings page and its settings.
-    $fieldmappingspage = new admin_settingpage('auth_oidc_field_mapping', get_string('settings_page_field_mapping', 'auth_oidc'));
+    $fieldmappingspage = new \auth_oidc\adminsetting\auth_oidc_admin_settingpage(
+        'auth_oidc_field_mapping',
+        get_string('settings_page_field_mapping', 'auth_oidc'),
+        'moodle/site:config',
+        $notconnected
+    );
 
     // Add navigation tabs.
     $fieldmappingspage->add(new admin_setting_heading(
@@ -955,13 +1017,43 @@ if ($hassiteconfig) {
 
     $ADMIN->add('oidcfolder', $fieldmappingspage);
 
+    // Role sync settings page.
+    $rolesyncpage = new \auth_oidc\adminsetting\auth_oidc_admin_settingpage(
+        'auth_oidc_role_sync',
+        get_string('settings_page_role_sync', 'auth_oidc'),
+        'moodle/site:config',
+        $notconnected
+    );
+    $rolesyncpage->add(new admin_setting_heading(
+        'auth_oidc_role_sync_nav',
+        '',
+        auth_oidc_get_settings_nav_html('auth_oidc_role_sync', null, get_string('settings_role_sync_intro', 'auth_oidc'))
+    ));
+
+    // Claim value to role mapping.
+    $rolesyncpage->add(new auth_oidc_admin_setting_rolesyncmapping(
+        'auth_oidc/rolesync_claimmap',
+        get_string('settings_role_sync_claimmap', 'auth_oidc'),
+        get_string('settings_role_sync_claimmap_details', 'auth_oidc')
+    ));
+
+    // Remove roles that are no longer matched.
+    $rolesyncpage->add(new admin_setting_configcheckbox(
+        'auth_oidc/rolesync_revoke',
+        get_string('settings_role_sync_revoke', 'auth_oidc'),
+        get_string('settings_role_sync_revoke_details', 'auth_oidc'),
+        '1'
+    ));
+
+    $ADMIN->add('oidcfolder', $rolesyncpage);
+
     // Display locking / mapping of profile fields.
     $authplugin = get_auth_plugin('oidc');
     auth_oidc_display_auth_lock_options(
         $fieldmappingspage,
         $authplugin->authtype,
         $authplugin->userfields,
-        get_string('cfg_field_mapping_desc', 'auth_oidc'),
+        auth_oidc_get_field_mapping_description(),
         true,
         false,
         $authplugin->get_custom_user_profile_fields()

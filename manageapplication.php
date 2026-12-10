@@ -42,12 +42,20 @@ $PAGE->set_heading(get_string('settings_page_application_wizard', 'auth_oidc'));
 $PAGE->set_title(get_string('settings_page_application_wizard', 'auth_oidc'));
 
 $jsparams = [AUTH_OIDC_IDP_TYPE_MICROSOFT_IDENTITY_PLATFORM, AUTH_OIDC_AUTH_METHOD_SECRET, AUTH_OIDC_AUTH_METHOD_CERTIFICATE,
-    get_string('auth_method_certificate', 'auth_oidc')];
+    get_string('auth_method_certificate', 'auth_oidc'), AUTH_OIDC_IDP_TYPE_NOT_CONNECTED];
 $jsmodule = [
     'name' => 'auth_oidc',
     'fullpath' => '/auth/oidc/js/module.js',
 ];
+$PAGE->requires->jquery();
 $PAGE->requires->js_init_call('M.auth_oidc.init', $jsparams, true, $jsmodule);
+auth_oidc_require_endpoint_autoupdate_js('id_idptype', 'id_authendpoint', 'id_tokenendpoint');
+$PAGE->requires->js_init_call(
+    'M.auth_oidc.init_scope',
+    ['#id_idptype', '#id_oidcscope', AUTH_OIDC_IDP_TYPE_MICROSOFT_IDENTITY_PLATFORM],
+    true,
+    $jsmodule
+);
 
 navigation_node::require_admin_tree();
 
@@ -132,10 +140,25 @@ if ($form->is_cancelled()) {
             break;
     }
 
+    // Only the IdP type is saved while no IdP type is chosen: the other fields are hidden and not configured.
+    if ($fromform->idptype == AUTH_OIDC_IDP_TYPE_NOT_CONNECTED) {
+        $configstosave = ['idptype'];
+    }
+
+    // Check whether the site is connected to Microsoft Graph before saving, because saving the settings clears the application
+    // tokens and the verify setup results.
+    $isgraphapiconnected = auth_oidc_is_graph_api_connected();
+
     // Save config settings.
-    $updateapplicationtokenrequired = false;
+    $previousidptype = (int) get_config('auth_oidc', 'idptype');
+    $verifysetupinvalid = false;
     $settingschanged = false;
     foreach ($configstosave as $config) {
+        // A setting that is hidden in the form, such as the resource for the IdP types that do not use it, is not submitted.
+        if (!property_exists($fromform, $config)) {
+            continue;
+        }
+
         $existingsetting = get_config('auth_oidc', $config);
         $newvalue = $fromform->$config;
 
@@ -169,33 +192,25 @@ if ($form->is_cancelled()) {
             }
             set_config($config, $newvalue, 'auth_oidc');
             $settingschanged = true;
-            if ($config != 'secretexpiryrecipients') {
-                $updateapplicationtokenrequired = true;
+            if (in_array($config, AUTH_OIDC_VERIFYSETUP_SETTINGS)) {
+                $verifysetupinvalid = true;
             }
         }
     }
 
-    // Redirect destination and message depend on IdP type.
-    $isgraphapiconnected = false;
-    if ($fromform->idptype != AUTH_OIDC_IDP_TYPE_OTHER) {
-        if (auth_oidc_is_local_365_installed()) {
-            $isgraphapiconnected = true;
-        }
-    }
+    // The logout endpoint follows the IdP type.
+    auth_oidc_convert_logout_endpoint($previousidptype, (int) $fromform->idptype);
 
-    if ($updateapplicationtokenrequired) {
-        if ($isgraphapiconnected) {
-            // First, delete the existing application token and purge cache.
-            unset_config('apptokens', 'local_o365');
-            unset_config('verifysetupresult', 'local_o365');
-            purge_all_caches();
-
-            // Then show the message to the user with instructions to update the application token.
-            $localo365configurl = new url('/admin/settings.php', ['section' => 'local_o365']);
-            redirect($localo365configurl, get_string('application_updated_microsoft', 'auth_oidc'));
-        } else {
-            redirect($url, get_string('application_updated', 'auth_oidc'));
-        }
+    // The application tokens and the verify setup results are cleared when the settings are saved. Send the site admin to verify
+    // the setup again only if the site was connected to Microsoft Graph, and the IdP type has a Microsoft Graph application:
+    // there is none for "Not connected", Other and Microsoft Entra External ID.
+    $nographidptypes = [
+        AUTH_OIDC_IDP_TYPE_NOT_CONNECTED,
+        AUTH_OIDC_IDP_TYPE_OTHER,
+        AUTH_OIDC_IDP_TYPE_MICROSOFT_ENTRA_EXTERNAL_ID,
+    ];
+    if ($verifysetupinvalid && $isgraphapiconnected && !in_array($fromform->idptype, $nographidptypes)) {
+        redirect(auth_oidc_get_verifysetup_url(), get_string('application_updated_microsoft', 'auth_oidc'));
     } else if ($settingschanged) {
         redirect($url, get_string('application_updated', 'auth_oidc'));
     } else {
